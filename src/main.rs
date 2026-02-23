@@ -34,12 +34,37 @@ fn execute_tool(name: &str, arguments: &Value) -> Result<String, Box<dyn std::er
                 .as_str()
                 .ok_or("Missing content in Write tool arguments")?;
             eprintln!("Writing to file: {}", file_path);
-            // Create parent directories if they don't exist
             if let Some(parent) = std::path::Path::new(file_path).parent() {
                 std::fs::create_dir_all(parent)?;
             }
             std::fs::write(file_path, content)?;
             Ok(format!("Successfully wrote to {}", file_path))
+        }
+        "Bash" | "bash" | "shell" | "execute" => {
+            let command = arguments["command"]
+                .as_str()
+                .ok_or("Missing command in Bash tool arguments")?;
+            eprintln!("Executing command: {}", command);
+            let output = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(command)
+                .output()?;
+            let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+            let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+            let mut result = String::new();
+            if !stdout.is_empty() {
+                result.push_str(&stdout);
+            }
+            if !stderr.is_empty() {
+                if !result.is_empty() {
+                    result.push('\n');
+                }
+                result.push_str(&stderr);
+            }
+            if result.is_empty() {
+                result = format!("Command executed successfully (exit code: {})", output.status.code().unwrap_or(-1));
+            }
+            Ok(result)
         }
         _ => Err(format!("Unknown tool: {}", name).into()),
     }
@@ -83,6 +108,23 @@ fn tool_specs() -> Vec<Value> {
                         }
                     },
                     "required": ["file_path", "content"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "Bash",
+                "description": "Execute a shell command",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "command": {
+                            "type": "string",
+                            "description": "The command to execute"
+                        }
+                    },
+                    "required": ["command"]
                 }
             }
         }),
@@ -252,9 +294,36 @@ async fn call_bedrock(prompt: &str) -> Result<String, Box<dyn std::error::Error>
             .build()?,
     );
 
+    let bash_schema = Document::Object(
+        std::collections::HashMap::from([
+            ("type".to_string(), Document::String("object".to_string())),
+            ("properties".to_string(), Document::Object(
+                std::collections::HashMap::from([(
+                    "command".to_string(),
+                    Document::Object(std::collections::HashMap::from([
+                        ("type".to_string(), Document::String("string".to_string())),
+                        ("description".to_string(), Document::String("The command to execute".to_string())),
+                    ])),
+                )]),
+            )),
+            ("required".to_string(), Document::Array(vec![
+                Document::String("command".to_string()),
+            ])),
+        ]),
+    );
+
+    let bash_tool = Tool::ToolSpec(
+        ToolSpecification::builder()
+            .name("Bash")
+            .description("Execute a shell command")
+            .input_schema(ToolInputSchema::Json(bash_schema))
+            .build()?,
+    );
+
     let tool_config = ToolConfiguration::builder()
         .tools(read_tool)
         .tools(write_tool)
+        .tools(bash_tool)
         .build()?;
 
     // Initialize conversation with user prompt
