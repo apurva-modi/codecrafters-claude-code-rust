@@ -30,6 +30,27 @@ fn execute_tool(name: &str, arguments: &Value) -> Result<String, Box<dyn std::er
     }
 }
 
+/// Tool specification for the Read tool (OpenRouter format)
+fn read_tool_spec() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": "Read",
+            "description": "Read and return the contents of a file",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "file_path": {
+                        "type": "string",
+                        "description": "The path to the file to read"
+                    }
+                },
+                "required": ["file_path"]
+            }
+        }
+    })
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
@@ -43,7 +64,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         call_bedrock(&args.prompt).await?
     };
 
-    // You can use print statements as follows for debugging, they'll be visible when running tests.
     eprintln!("Logs from your program will appear here!");
 
     print!("{}", content);
@@ -61,64 +81,73 @@ async fn call_openrouter(prompt: &str, api_key: &str) -> Result<String, Box<dyn 
 
     let client = Client::with_config(config);
 
-    let response: Value = client
-        .chat()
-        .create_byot(json!({
-            "messages": [
-                {
-                    "role": "user",
-                    "content": prompt
-                }
-            ],
-            "model": "anthropic/claude-haiku-4.5",
-            "tools": [
-                {
-                    "type": "function",
-                    "function": {
-                        "name": "Read",
-                        "description": "Read and return the contents of a file",
-                        "parameters": {
-                            "type": "object",
-                            "properties": {
-                                "file_path": {
-                                    "type": "string",
-                                    "description": "The path to the file to read"
-                                }
-                            },
-                            "required": ["file_path"]
-                        }
-                    }
-                }
-            ]
-        }))
-        .await?;
+    // Initialize conversation with user prompt
+    let mut messages = vec![json!({"role": "user", "content": prompt})];
+    let tools = vec![read_tool_spec()];
 
-    eprintln!("OpenRouter response: {}", serde_json::to_string_pretty(&response)?);
+    // Agent loop
+    loop {
+        eprintln!("Sending request with {} messages", messages.len());
 
-    let message = &response["choices"][0]["message"];
+        let response: Value = client
+            .chat()
+            .create_byot(json!({
+                "messages": messages,
+                "model": "anthropic/claude-haiku-4.5",
+                "tools": tools
+            }))
+            .await?;
 
-    // Check if the response contains tool calls
-    if let Some(tool_calls) = message["tool_calls"].as_array() {
-        if let Some(tool_call) = tool_calls.first() {
-            let function_name = tool_call["function"]["name"]
+        eprintln!("OpenRouter response: {}", serde_json::to_string_pretty(&response)?);
+
+        let message = response["choices"][0]["message"].clone();
+
+        // Add the assistant's message to conversation history
+        messages.push(message.clone());
+
+        // Check if the response contains tool calls
+        let has_tool_calls = message["tool_calls"]
+            .as_array()
+            .map_or(false, |tc| !tc.is_empty());
+
+        if has_tool_calls {
+            let tool_calls = message["tool_calls"].as_array().unwrap();
+
+            for tool_call in tool_calls {
+                let tool_call_id = tool_call["id"]
+                    .as_str()
+                    .ok_or("Missing tool call id")?;
+                let function_name = tool_call["function"]["name"]
+                    .as_str()
+                    .ok_or("Missing function name in tool call")?;
+                let arguments_str = tool_call["function"]["arguments"]
+                    .as_str()
+                    .ok_or("Missing function arguments in tool call")?;
+                let arguments: Value = serde_json::from_str(arguments_str)?;
+
+                eprintln!("Executing tool: {} with args: {}", function_name, arguments);
+
+                let result = match execute_tool(function_name, &arguments) {
+                    Ok(output) => output,
+                    Err(e) => format!("Error executing tool: {}", e),
+                };
+
+                // Add tool result to conversation history
+                messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": tool_call_id,
+                    "content": result
+                }));
+            }
+        } else {
+            // No tool calls — return the final text content
+            let content = message["content"]
                 .as_str()
-                .ok_or("Missing function name in tool call")?;
-            let arguments_str = tool_call["function"]["arguments"]
-                .as_str()
-                .ok_or("Missing function arguments in tool call")?;
-            let arguments: Value = serde_json::from_str(arguments_str)?;
-
-            return execute_tool(function_name, &arguments);
+                .unwrap_or("")
+                .to_string();
+            return Ok(content);
         }
     }
-
-    // No tool calls, return the text content
-    let content = message["content"]
-        .as_str()
-        .unwrap_or("")
-        .to_string();
-
-    Ok(content)
 }
 
 async fn call_bedrock(prompt: &str) -> Result<String, Box<dyn std::error::Error>> {
@@ -128,7 +157,7 @@ async fn call_bedrock(prompt: &str) -> Result<String, Box<dyn std::error::Error>
     let aws_config = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
     let bedrock_client = aws_sdk_bedrockruntime::Client::new(&aws_config);
 
-    // Build the tool input schema as a Document
+    // Build the tool configuration
     let tool_schema = Document::Object(
         std::collections::HashMap::from([
             (
@@ -178,43 +207,95 @@ async fn call_bedrock(prompt: &str) -> Result<String, Box<dyn std::error::Error>
         .tools(read_tool)
         .build()?;
 
-    let message = BedrockMessage::builder()
+    // Initialize conversation with user prompt
+    let initial_message = BedrockMessage::builder()
         .role(ConversationRole::User)
         .content(ContentBlock::Text(prompt.to_string()))
         .build()?;
 
-    let response = bedrock_client
-        .converse()
-        .model_id(&model_id)
-        .messages(message)
-        .tool_config(tool_config)
-        .send()
-        .await?;
+    let mut conversation: Vec<BedrockMessage> = vec![initial_message];
 
-    // Extract content from the response
-    let output = response.output().ok_or("No output in Bedrock response")?;
-    match output {
-        aws_sdk_bedrockruntime::types::ConverseOutput::Message(msg) => {
-            for block in msg.content() {
-                // Check for tool use blocks
-                if let ContentBlock::ToolUse(tool_use) = block {
-                    let name = tool_use.name();
-                    // Convert the Document input to serde_json::Value
-                    let input_doc = tool_use.input();
-                    let arguments = document_to_value(input_doc);
-                    return execute_tool(name, &arguments);
-                }
-            }
-            // No tool calls, return text content
-            let mut text_parts = Vec::new();
-            for block in msg.content() {
-                if let ContentBlock::Text(text) = block {
-                    text_parts.push(text.clone());
-                }
-            }
-            Ok(text_parts.join(""))
+    // Agent loop
+    loop {
+        eprintln!("Sending Bedrock request with {} messages", conversation.len());
+
+        let mut request = bedrock_client
+            .converse()
+            .model_id(&model_id)
+            .tool_config(tool_config.clone());
+
+        for msg in &conversation {
+            request = request.messages(msg.clone());
         }
-        _ => Err("Unexpected response type from Bedrock".into()),
+
+        let response = request.send().await?;
+
+        let stop_reason = response.stop_reason();
+        eprintln!("Bedrock stop reason: {:?}", stop_reason);
+
+        let output = response.output().ok_or("No output in Bedrock response")?;
+
+        match output {
+            aws_sdk_bedrockruntime::types::ConverseOutput::Message(msg) => {
+                // Collect tool use blocks and text blocks
+                let mut tool_uses: Vec<(String, String, Value)> = Vec::new(); // (tool_use_id, name, arguments)
+                let mut text_parts: Vec<String> = Vec::new();
+
+                for block in msg.content() {
+                    match block {
+                        ContentBlock::ToolUse(tool_use) => {
+                            let name = tool_use.name().to_string();
+                            let tool_use_id = tool_use.tool_use_id().to_string();
+                            let input_doc = tool_use.input();
+                            let arguments = document_to_value(input_doc);
+                            tool_uses.push((tool_use_id, name, arguments));
+                        }
+                        ContentBlock::Text(text) => {
+                            text_parts.push(text.clone());
+                        }
+                        _ => {}
+                    }
+                }
+
+                if tool_uses.is_empty() {
+                    // No tool calls — return final text
+                    return Ok(text_parts.join(""));
+                }
+
+                // Add assistant message to conversation
+                conversation.push(msg.clone());
+
+                // Execute each tool and build tool result message
+                let mut tool_result_blocks: Vec<ContentBlock> = Vec::new();
+
+                for (tool_use_id, name, arguments) in &tool_uses {
+                    eprintln!("Executing Bedrock tool: {} with args: {}", name, arguments);
+
+                    let result = match execute_tool(name, arguments) {
+                        Ok(output) => output,
+                        Err(e) => format!("Error executing tool: {}", e),
+                    };
+
+                    tool_result_blocks.push(ContentBlock::ToolResult(
+                        aws_sdk_bedrockruntime::types::ToolResultBlock::builder()
+                            .tool_use_id(tool_use_id.as_str())
+                            .content(
+                                aws_sdk_bedrockruntime::types::ToolResultContentBlock::Text(result)
+                            )
+                            .build()?,
+                    ));
+                }
+
+                // Add user message with tool results
+                let tool_result_message = BedrockMessage::builder()
+                    .role(ConversationRole::User)
+                    .set_content(Some(tool_result_blocks))
+                    .build()?;
+
+                conversation.push(tool_result_message);
+            }
+            _ => return Err("Unexpected response type from Bedrock".into()),
+        }
     }
 }
 
