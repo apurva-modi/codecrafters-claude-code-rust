@@ -15,7 +15,7 @@ struct Args {
     prompt: String,
 }
 
-/// Execute a tool call by name and arguments. Currently supports "Read".
+/// Execute a tool call by name and arguments. Supports "Read" and "Write".
 fn execute_tool(name: &str, arguments: &Value) -> Result<String, Box<dyn std::error::Error>> {
     match name {
         "Read" | "read" | "read_file" | "ReadFile" => {
@@ -26,29 +26,67 @@ fn execute_tool(name: &str, arguments: &Value) -> Result<String, Box<dyn std::er
             let contents = std::fs::read_to_string(file_path)?;
             Ok(contents)
         }
+        "Write" | "write" | "write_file" | "WriteFile" => {
+            let file_path = arguments["file_path"]
+                .as_str()
+                .ok_or("Missing file_path in Write tool arguments")?;
+            let content = arguments["content"]
+                .as_str()
+                .ok_or("Missing content in Write tool arguments")?;
+            eprintln!("Writing to file: {}", file_path);
+            // Create parent directories if they don't exist
+            if let Some(parent) = std::path::Path::new(file_path).parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(file_path, content)?;
+            Ok(format!("Successfully wrote to {}", file_path))
+        }
         _ => Err(format!("Unknown tool: {}", name).into()),
     }
 }
 
-/// Tool specification for the Read tool (OpenRouter format)
-fn read_tool_spec() -> Value {
-    json!({
-        "type": "function",
-        "function": {
-            "name": "Read",
-            "description": "Read and return the contents of a file",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "file_path": {
-                        "type": "string",
-                        "description": "The path to the file to read"
-                    }
-                },
-                "required": ["file_path"]
+/// Tool specifications for OpenRouter format
+fn tool_specs() -> Vec<Value> {
+    vec![
+        json!({
+            "type": "function",
+            "function": {
+                "name": "Read",
+                "description": "Read and return the contents of a file",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "file_path": {
+                            "type": "string",
+                            "description": "The path to the file to read"
+                        }
+                    },
+                    "required": ["file_path"]
+                }
             }
-        }
-    })
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "Write",
+                "description": "Write content to a file",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "file_path": {
+                            "type": "string",
+                            "description": "The path of the file to write to"
+                        },
+                        "content": {
+                            "type": "string",
+                            "description": "The content to write to the file"
+                        }
+                    },
+                    "required": ["file_path", "content"]
+                }
+            }
+        }),
+    ]
 }
 
 #[tokio::main]
@@ -83,7 +121,7 @@ async fn call_openrouter(prompt: &str, api_key: &str) -> Result<String, Box<dyn 
 
     // Initialize conversation with user prompt
     let mut messages = vec![json!({"role": "user", "content": prompt})];
-    let tools = vec![read_tool_spec()];
+    let tools = tool_specs();
 
     // Agent loop
     loop {
@@ -157,41 +195,44 @@ async fn call_bedrock(prompt: &str) -> Result<String, Box<dyn std::error::Error>
     let aws_config = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
     let bedrock_client = aws_sdk_bedrockruntime::Client::new(&aws_config);
 
-    // Build the tool configuration
-    let tool_schema = Document::Object(
+    // Build the tool configurations
+    let read_schema = Document::Object(
         std::collections::HashMap::from([
-            (
-                "type".to_string(),
-                Document::String("object".to_string()),
-            ),
-            (
-                "properties".to_string(),
-                Document::Object(
-                    std::collections::HashMap::from([(
-                        "file_path".to_string(),
-                        Document::Object(
-                            std::collections::HashMap::from([
-                                (
-                                    "type".to_string(),
-                                    Document::String("string".to_string()),
-                                ),
-                                (
-                                    "description".to_string(),
-                                    Document::String(
-                                        "The path to the file to read".to_string(),
-                                    ),
-                                ),
-                            ]),
-                        ),
-                    )]),
-                ),
-            ),
-            (
-                "required".to_string(),
-                Document::Array(vec![
-                    Document::String("file_path".to_string()),
+            ("type".to_string(), Document::String("object".to_string())),
+            ("properties".to_string(), Document::Object(
+                std::collections::HashMap::from([(
+                    "file_path".to_string(),
+                    Document::Object(std::collections::HashMap::from([
+                        ("type".to_string(), Document::String("string".to_string())),
+                        ("description".to_string(), Document::String("The path to the file to read".to_string())),
+                    ])),
+                )]),
+            )),
+            ("required".to_string(), Document::Array(vec![
+                Document::String("file_path".to_string()),
+            ])),
+        ]),
+    );
+
+    let write_schema = Document::Object(
+        std::collections::HashMap::from([
+            ("type".to_string(), Document::String("object".to_string())),
+            ("properties".to_string(), Document::Object(
+                std::collections::HashMap::from([
+                    ("file_path".to_string(), Document::Object(std::collections::HashMap::from([
+                        ("type".to_string(), Document::String("string".to_string())),
+                        ("description".to_string(), Document::String("The path of the file to write to".to_string())),
+                    ]))),
+                    ("content".to_string(), Document::Object(std::collections::HashMap::from([
+                        ("type".to_string(), Document::String("string".to_string())),
+                        ("description".to_string(), Document::String("The content to write to the file".to_string())),
+                    ]))),
                 ]),
-            ),
+            )),
+            ("required".to_string(), Document::Array(vec![
+                Document::String("file_path".to_string()),
+                Document::String("content".to_string()),
+            ])),
         ]),
     );
 
@@ -199,12 +240,21 @@ async fn call_bedrock(prompt: &str) -> Result<String, Box<dyn std::error::Error>
         ToolSpecification::builder()
             .name("Read")
             .description("Read and return the contents of a file")
-            .input_schema(ToolInputSchema::Json(tool_schema))
+            .input_schema(ToolInputSchema::Json(read_schema))
+            .build()?,
+    );
+
+    let write_tool = Tool::ToolSpec(
+        ToolSpecification::builder()
+            .name("Write")
+            .description("Write content to a file")
+            .input_schema(ToolInputSchema::Json(write_schema))
             .build()?,
     );
 
     let tool_config = ToolConfiguration::builder()
         .tools(read_tool)
+        .tools(write_tool)
         .build()?;
 
     // Initialize conversation with user prompt
